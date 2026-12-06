@@ -1,0 +1,64 @@
+name: clean-build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show pinned toolchain
+        run: rustup show
+
+      - name: Ensure dxc (Windows Kits, else official DXC release)
+        shell: pwsh
+        run: |
+          $kit = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($kit) {
+            Write-Host "Using dxc from Windows Kits: $($kit.FullName)"
+          } else {
+            Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip" -OutFile dxc.zip
+            Expand-Archive dxc.zip -DestinationPath dxc-bin
+            $d = Get-ChildItem dxc-bin -Recurse -Filter dxc.exe | Select-Object -First 1
+            if (-not $d) { throw "dxc.exe not found after extracting the official release" }
+            Add-Content -Path $env:GITHUB_ENV -Value "DXC=$($d.FullName)"
+            Write-Host "Using dxc from official DirectXShaderCompiler release: $($d.FullName)"
+          }
+
+      - name: Build larp.exe (release, locked)
+        run: cargo build --release --locked -p larp
+
+      - name: Hash and collect outputs
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $exe = "target\release\larp.exe"
+          if (-not (Test-Path $exe)) { throw "larp.exe not produced" }
+          $h = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "larp.exe SHA256: $h" | Out-File -Encoding ascii larp-exe-SHA256.txt
+          Get-Content larp-exe-SHA256.txt
+          Copy-Item $exe larp.exe
+          if (Test-Path "target\shader-replace") { Copy-Item -Recurse "target\shader-replace" shader-replace }
+
+      - name: Upload artifact (fallback via Actions UI)
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-4.5-clean-build
+          path: |
+            larp.exe
+            larp-exe-SHA256.txt
+            shader-replace
+          if-no-files-found: warn
+
+      - name: Create release (assets downloadable without login)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v4.5-clean-${{ github.run_number }}" larp.exe larp-exe-SHA256.txt --title "larp.exe clean build (v2026.12.06-amd-4.5, d4dbf22)" --notes "larp.exe compiled in GitHub Actions (windows-latest, MSVC, Rust 1.98.1 pinned by rust-toolchain.toml) from source of iceboerg00/larp-amd tag v2026.12.06-amd-4.5, commit d4dbf2295750a3a4916f919e068b6fb7d1f71db6. SHA256 of the exe in larp-exe-SHA256.txt. GPL-3.0-or-later."
