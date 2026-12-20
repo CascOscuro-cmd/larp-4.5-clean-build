@@ -1,0 +1,103 @@
+name: vodka-clean-build
+
+on:
+  push:
+    branches: [vodka-clean]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout (this repo)
+        uses: actions/checkout@v4
+
+      - name: Checkout VODKA source at pinned tag
+        uses: actions/checkout@v4
+        with:
+          repository: skuza-oss/vodka
+          ref: v0.8.1
+          path: vodka
+
+      - name: Verify pinned commit
+        run: |
+          $sha = (git -C vodka rev-parse HEAD).Trim()
+          $expected = 'da4549a766325faecbd58d7c0b830b1614d2b44b'
+          if ($sha -ne $expected) { throw "Unexpected commit $sha (expected $expected)" }
+          Write-Host "Source commit verified: $sha (skuza-oss/vodka tag v0.8.1)"
+
+      - name: Free disk space (unused preinstalled tools)
+        run: |
+          foreach ($p in @('C:\Program Files\Android', 'C:\Program Files (x86)\Android', 'C:\Program Files\dotnet')) {
+            if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction SilentlyContinue }
+          }
+          Write-Host ("Free GB on C: " + [math]::Round((Get-PSDrive C).Free / 1GB, 1))
+
+      - name: Show pinned Rust toolchain
+        working-directory: vodka
+        run: rustup show
+
+      - name: Ensure dxc (Windows Kits, else official DXC release)
+        run: |
+          $kit = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($kit) {
+            Write-Host "Using dxc from Windows Kits: $($kit.FullName)"
+          } else {
+            Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip" -OutFile dxc.zip
+            Expand-Archive dxc.zip -DestinationPath dxc-bin
+            $d = Get-ChildItem dxc-bin -Recurse -Filter dxc.exe | Select-Object -First 1
+            if (-not $d) { throw "dxc.exe not found after extracting the official release" }
+            Add-Content -Path $env:GITHUB_ENV -Value "DXC=$($d.FullName)"
+            Write-Host "Using dxc from official DirectXShaderCompiler release: $($d.FullName)"
+          }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+
+      - name: Build + package (official release script, portable ZIP)
+        working-directory: vodka
+        run: .\scripts\build-release.ps1 -SkipInstaller
+
+      - name: Collect outputs
+        run: |
+          Get-ChildItem vodka\dist
+          Copy-Item vodka\dist\vodka-win64.zip .
+          Copy-Item vodka\dist\SHA256SUMS.txt .
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload artifact (fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-0.8.1-clean
+          path: |
+            vodka-win64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create release (assets downloadable without login)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $lines = @(
+            'Clean build of VODKA v0.8.1, compiled from source in GitHub Actions (windows-latest, MSVC, Rust 1.98.1 pinned by rust-toolchain.toml).',
+            'Source: skuza-oss/vodka tag v0.8.1, commit da4549a766325faecbd58d7c0b830b1614d2b44b (SHA verified in-workflow before building).',
+            'Built with the project own scripts/build-release.ps1 (portable package, installer skipped): embedded build ID verified in both vodka.exe and vodka-launcher.exe, SHADER_PACK_SHA256 verified against the compiled shader tree, shader-key sanity run passed.',
+            'SHA256 of vodka-win64.zip is listed in SHA256SUMS.txt (same format as the official releases).',
+            'This is a clean rebuild, NOT an official skuza binary. Differs from the official release: no VODKA-Setup.exe installer, no Linux archive.',
+            'GPL-3.0-or-later.'
+          )
+          $notes = $lines -join [Environment]::NewLine
+          gh release create "v0.8.1-clean-${{ github.run_number }}" vodka-win64.zip SHA256SUMS.txt --title "VODKA v0.8.1 clean build (da4549a)" --notes $notes
