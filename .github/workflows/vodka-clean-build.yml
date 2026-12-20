@@ -34,6 +34,36 @@ jobs:
           if ($sha -ne $expected) { throw "Unexpected commit $sha (expected $expected)" }
           Write-Host "Source commit verified: $sha (skuza-oss/vodka tag v0.8.1)"
 
+      - name: Patch - align SHADER_PACK_SHA256 with this build's compiled shader pack (one line)
+        run: |
+          # skuza-oss/vodka#2574 (confirmed by skuza): a locally compiled shader pack
+          # can differ from the official one because the pinned digest was produced by
+          # a different dxc build. build-release.ps1 itself says "Update
+          # SHADER_PACK_SHA256 before packaging" - this is the sanctioned path.
+          # New value computed deterministically with dxc v1.10.2611 (official release)
+          # over the v0.8.1 shaders/replace tree, same flags as apps/larp/build.rs.
+          $f = Join-Path (Get-Location) 'vodka\launcher\src-tauri\src\pcsetup.rs'
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $raw = [IO.File]::ReadAllText($f)
+          $old = '07c01fdb1554eda6d3cd1116d094bc9f6fa619722bcd6c1bfff40d2850d57ebf'
+          $new = 'edd03c131da9e540f1ed11ab83b37995aac1fa515a7535022a03e50202be3213'
+          $count = ([regex]::Matches($raw, [regex]::Escape($old))).Count
+          if ($count -ne 1) { throw "Expected exactly 1 occurrence of '$old', found $count" }
+          [IO.File]::WriteAllText($f, $raw.Replace($old, $new), $utf8)
+          $diff = git -C vodka diff
+          Write-Host ($diff -join [Environment]::NewLine)
+          $removal = $false; $addition = $false
+          foreach ($l in $diff) {
+            if ($l -match ('^-\s*const SHADER_PACK_SHA256.*' + $old)) { $removal = $true }
+            if ($l -match ('^\+\s*const SHADER_PACK_SHA256.*' + $new)) { $addition = $true }
+          }
+          if (-not $removal) { throw 'Patch not visible in diff (removal side)' }
+          if (-not $addition) { throw 'Patch not visible in diff (addition side)' }
+          git -C vodka config user.name "clean-build"
+          git -C vodka config user.email "clean@build.local"
+          git -C vodka commit -am "Align SHADER_PACK_SHA256 with locally compiled shader pack (dxc v1.10.2611)"
+          Write-Host ("Patched fork commit: " + (git -C vodka rev-parse HEAD).Trim())
+
       - name: Free disk space (unused preinstalled tools)
         run: |
           foreach ($p in @('C:\Program Files\Android', 'C:\Program Files (x86)\Android', 'C:\Program Files\dotnet', 'C:\Program Files\Microsoft SQL Server', 'C:\Program Files (x86)\Microsoft SQL Server', 'C:\Program Files\Azure Data Studio')) {
@@ -45,19 +75,17 @@ jobs:
         working-directory: vodka
         run: rustup show
 
-      - name: Ensure dxc (Windows Kits, else official DXC release)
+      - name: Ensure dxc (pinned official release v1.10.2611)
         run: |
-          $kit = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($kit) {
-            Write-Host "Using dxc from Windows Kits: $($kit.FullName)"
-          } else {
-            Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip" -OutFile dxc.zip
-            Expand-Archive dxc.zip -DestinationPath dxc-bin
-            $d = Get-ChildItem dxc-bin -Recurse -Filter dxc.exe | Select-Object -First 1
-            if (-not $d) { throw "dxc.exe not found after extracting the official release" }
-            Add-Content -Path $env:GITHUB_ENV -Value "DXC=$($d.FullName)"
-            Write-Host "Using dxc from official DirectXShaderCompiler release: $($d.FullName)"
-          }
+          # Deterministic compiler: ALWAYS use the official DirectXShaderCompiler
+          # v1.10.2611 Windows release, never the Windows Kits copy, so the compiled
+          # shader pack bytes (and therefore SHADER_PACK_SHA256) are reproducible.
+          Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip" -OutFile dxc.zip
+          Expand-Archive dxc.zip -DestinationPath dxc-bin
+          $d = Get-ChildItem dxc-bin -Recurse -Filter dxc.exe | Select-Object -First 1
+          if (-not $d) { throw "dxc.exe not found after extracting the official release" }
+          Add-Content -Path $env:GITHUB_ENV -Value "DXC=$($d.FullName)"
+          Write-Host "Using pinned dxc: $($d.FullName)"
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -73,7 +101,20 @@ jobs:
           # Cap parallel rustc jobs: the standard runner died mid-build on the
           # first attempt (fat LTO + Tauri). Parallelism only; artifact identical.
           CARGO_BUILD_JOBS: '2'
-        run: .\scripts\build-release.ps1 -SkipInstaller
+        run: |
+          .\scripts\build-release.ps1 -SkipInstaller *>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'build.log')
+          if (-not (Test-Path .\dist\vodka-win64.zip)) { throw 'build-release.ps1 did not produce dist\vodka-win64.zip (see build.log, published to the diagnostics branch)' }
+
+      - name: Publish build log to diagnostics branch
+        if: always()
+        run: |
+          $log = Join-Path $env:GITHUB_WORKSPACE 'build.log'
+          if (-not (Test-Path $log)) { Write-Host 'No build.log to publish'; exit 0 }
+          git config user.name clean-build
+          git config user.email clean@build.local
+          git add -f build.log
+          git commit -m "build log run-${{ github.run_number }} attempt-${{ github.run_attempt }}" --allow-empty
+          git push origin HEAD:diagnostics --force
 
       - name: Collect outputs
         run: |
@@ -95,9 +136,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $patched = (git -C vodka rev-parse HEAD).Trim()
           $lines = @(
             'Clean build of VODKA v0.8.1, compiled from source in GitHub Actions (windows-latest, MSVC, Rust 1.98.1 pinned by rust-toolchain.toml).',
             'Source: skuza-oss/vodka tag v0.8.1, commit da4549a766325faecbd58d7c0b830b1614d2b44b (SHA verified in-workflow before building).',
+            ('One-line source patch, committed in the vodka checkout before building (patched fork commit ' + $patched + '): SHADER_PACK_SHA256 in launcher/src-tauri/src/pcsetup.rs aligned with the shader pack compiled by THIS build with the pinned dxc v1.10.2611. The upstream pinned digest came from a different dxc build and is not reproducible from source (skuza-oss/vodka#2574); build-release.ps1 itself instructs updating the constant. No other source changes.'),
             'Built with the project own scripts/build-release.ps1 (portable package, installer skipped): embedded build ID verified in both vodka.exe and vodka-launcher.exe, SHADER_PACK_SHA256 verified against the compiled shader tree, shader-key sanity run passed.',
             'SHA256 of vodka-win64.zip is listed in SHA256SUMS.txt (same format as the official releases).',
             'This is a clean rebuild, NOT an official skuza binary. Differs from the official release: no VODKA-Setup.exe installer, no Linux archive.',
