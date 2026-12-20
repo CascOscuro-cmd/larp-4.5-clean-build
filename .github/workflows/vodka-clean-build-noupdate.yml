@@ -1,0 +1,122 @@
+name: vodka-clean-build-noupdate
+
+on:
+  push:
+    branches: [vodka-clean-noupdate]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout (this repo)
+        uses: actions/checkout@v4
+
+      - name: Checkout VODKA source at pinned tag
+        uses: actions/checkout@v4
+        with:
+          repository: skuza-oss/vodka
+          ref: v0.8.1
+          path: vodka
+
+      - name: Verify pinned commit
+        run: |
+          $sha = (git -C vodka rev-parse HEAD).Trim()
+          $expected = 'da4549a766325faecbd58d7c0b830b1614d2b44b'
+          if ($sha -ne $expected) { throw "Unexpected commit $sha (expected $expected)" }
+          Write-Host "Source commit verified: $sha (skuza-oss/vodka tag v0.8.1)"
+
+      - name: Patch - disable automatic update check (one line)
+        run: |
+          $f = Join-Path (Get-Location) 'vodka\launcher\src-tauri\src\platform\mod.rs'
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $raw = [IO.File]::ReadAllText($f)
+          $pattern = 'update_mode: "automatic",'
+          $count = ([regex]::Matches($raw, [regex]::Escape($pattern))).Count
+          if ($count -ne 1) { throw "Expected exactly 1 occurrence of '$pattern', found $count" }
+          [IO.File]::WriteAllText($f, $raw.Replace($pattern, 'update_mode: "manual",'), $utf8)
+          $diff = git -C vodka diff
+          Write-Host $diff
+          if ($diff -notmatch '\-.*update_mode: "automatic",') { throw 'Patch not visible in diff (removal side)' }
+          if ($diff -notmatch '\+.*update_mode: "manual",') { throw 'Patch not visible in diff (addition side)' }
+          git -C vodka config user.name "clean-build"
+          git -C vodka config user.email "clean@build.local"
+          git -C vodka commit -am "Disable automatic update check (update_mode manual)"
+          Write-Host ("Patched fork commit: " + (git -C vodka rev-parse HEAD).Trim())
+
+      - name: Free disk space (unused preinstalled tools)
+        run: |
+          foreach ($p in @('C:\Program Files\Android', 'C:\Program Files (x86)\Android', 'C:\Program Files\dotnet')) {
+            if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction SilentlyContinue }
+          }
+          Write-Host ("Free GB on C: " + [math]::Round((Get-PSDrive C).Free / 1GB, 1))
+
+      - name: Show pinned Rust toolchain
+        working-directory: vodka
+        run: rustup show
+
+      - name: Ensure dxc (Windows Kits, else official DXC release)
+        run: |
+          $kit = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($kit) {
+            Write-Host "Using dxc from Windows Kits: $($kit.FullName)"
+          } else {
+            Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip" -OutFile dxc.zip
+            Expand-Archive dxc.zip -DestinationPath dxc-bin
+            $d = Get-ChildItem dxc-bin -Recurse -Filter dxc.exe | Select-Object -First 1
+            if (-not $d) { throw "dxc.exe not found after extracting the official release" }
+            Add-Content -Path $env:GITHUB_ENV -Value "DXC=$($d.FullName)"
+            Write-Host "Using dxc from official DirectXShaderCompiler release: $($d.FullName)"
+          }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+
+      - name: Build + package (official release script, portable ZIP)
+        working-directory: vodka
+        run: .\scripts\build-release.ps1 -SkipInstaller
+
+      - name: Collect outputs
+        run: |
+          Get-ChildItem vodka\dist
+          Copy-Item vodka\dist\vodka-win64.zip .
+          Copy-Item vodka\dist\SHA256SUMS.txt .
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload artifact (fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-0.8.1-clean-noupdate
+          path: |
+            vodka-win64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create release (assets downloadable without login)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $patched = (git -C vodka rev-parse HEAD).Trim()
+          $lines = @(
+            'Clean build of VODKA v0.8.1 + ONE-LINE PATCH: automatic update check disabled (update_mode manual in launcher/src-tauri/src/platform/mod.rs). The launcher no longer queries GitHub/mirror for updates and offers no in-app update path.',
+            ('Base source: skuza-oss/vodka tag v0.8.1, commit da4549a766325faecbd58d7c0b830b1614d2b44b (SHA verified in-workflow). Patched fork commit: ' + $patched),
+            'Compiled in GitHub Actions (windows-latest, MSVC, Rust 1.98.1 pinned by rust-toolchain.toml) with the project own scripts/build-release.ps1 (portable package, installer skipped): embedded build ID verified in both vodka.exe and vodka-launcher.exe, SHADER_PACK_SHA256 verified, shader-key sanity run passed.',
+            'SHA256 of vodka-win64.zip is listed in SHA256SUMS.txt (same format as the official releases).',
+            'This is a patched clean rebuild, NOT an official skuza binary. The one-line diff is printed in the build log (step: Patch).',
+            'GPL-3.0-or-later.'
+          )
+          $notes = $lines -join [Environment]::NewLine
+          gh release create "v0.8.1-clean-noupdate-${{ github.run_number }}" vodka-win64.zip SHA256SUMS.txt --title "VODKA v0.8.1 clean build NO-UPDATES (da4549a + 1-line patch)" --notes $notes
