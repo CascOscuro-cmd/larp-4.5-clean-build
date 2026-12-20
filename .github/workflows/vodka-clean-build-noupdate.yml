@@ -44,9 +44,14 @@ jobs:
           if ($count -ne 1) { throw "Expected exactly 1 occurrence of '$pattern', found $count" }
           [IO.File]::WriteAllText($f, $raw.Replace($pattern, 'update_mode: "manual",'), $utf8)
           $diff = git -C vodka diff
-          Write-Host $diff
-          if ($diff -notmatch '\-.*update_mode: "automatic",') { throw 'Patch not visible in diff (removal side)' }
-          if ($diff -notmatch '\+.*update_mode: "manual",') { throw 'Patch not visible in diff (addition side)' }
+          Write-Host ($diff -join [Environment]::NewLine)
+          $removal = $false; $addition = $false
+          foreach ($l in $diff) {
+            if ($l -match '^-\s*update_mode: "automatic",') { $removal = $true }
+            if ($l -match '^\+\s*update_mode: "manual",') { $addition = $true }
+          }
+          if (-not $removal) { throw 'Patch not visible in diff (removal side)' }
+          if (-not $addition) { throw 'Patch not visible in diff (addition side)' }
           git -C vodka config user.name "clean-build"
           git -C vodka config user.email "clean@build.local"
           git -C vodka commit -am "Disable automatic update check (update_mode manual)"
