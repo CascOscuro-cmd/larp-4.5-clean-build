@@ -40,13 +40,17 @@ jobs:
           # can differ from the official one because the pinned digest was produced by
           # a different dxc build. build-release.ps1 itself says "Update
           # SHADER_PACK_SHA256 before packaging" - this is the sanctioned path.
-          # New value computed deterministically with dxc v1.10.2611 (official release)
-          # over the v0.8.1 shaders/replace tree, same flags as apps/larp/build.rs.
+          # New value = the pack hash computed by the GitHub runner itself with the
+          # pinned dxc v1.10.2611 x64 over the v0.8.1 shaders/replace tree (observed
+          # in run #4 of BOTH variants; identical across two independent runners, so
+          # deterministic). The Windows dxc build emits different DXIL bytes than the
+          # Linux build of the same version, hence this differs from the locally
+          # Linux-computed edd03c... value.
           $f = Join-Path (Get-Location) 'vodka\launcher\src-tauri\src\pcsetup.rs'
           $utf8 = New-Object System.Text.UTF8Encoding($false)
           $raw = [IO.File]::ReadAllText($f)
           $old = '07c01fdb1554eda6d3cd1116d094bc9f6fa619722bcd6c1bfff40d2850d57ebf'
-          $new = 'edd03c131da9e540f1ed11ab83b37995aac1fa515a7535022a03e50202be3213'
+          $new = '8de5a99fd5c12388251ae1b3930e8234159cc61c9b5c53918036d4b9702f1534'
           $count = ([regex]::Matches($raw, [regex]::Escape($old))).Count
           if ($count -ne 1) { throw "Expected exactly 1 occurrence of '$old', found $count" }
           [IO.File]::WriteAllText($f, $raw.Replace($old, $new), $utf8)
