@@ -62,6 +62,9 @@ jobs:
           git -C vodka config user.name "clean-build"
           git -C vodka config user.email "clean@build.local"
           git -C vodka commit -am "Align SHADER_PACK_SHA256 with locally compiled shader pack (dxc v1.10.2611)"
+          if ($LASTEXITCODE -ne 0) { throw "git commit failed (exit $LASTEXITCODE)" }
+          $dirty = git -C vodka status --porcelain
+          if ($dirty) { throw "vodka checkout still dirty after patch commit: $($dirty -join '; ')" }
           Write-Host ("Patched fork commit: " + (git -C vodka rev-parse HEAD).Trim())
 
       - name: Free disk space (unused preinstalled tools)
@@ -82,8 +85,19 @@ jobs:
           # shader pack bytes (and therefore SHADER_PACK_SHA256) are reproducible.
           Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip" -OutFile dxc.zip
           Expand-Archive dxc.zip -DestinationPath dxc-bin
-          $d = Get-ChildItem dxc-bin -Recurse -Filter dxc.exe | Select-Object -First 1
-          if (-not $d) { throw "dxc.exe not found after extracting the official release" }
+          # The zip ships arm64/x64/x86 builds; a naive -First 1 picks arm64
+          # (alphabetical), which cannot start on the x64 runner - run #3 died
+          # exactly this way. Select x64 explicitly and probe that it starts.
+          $d = Get-ChildItem dxc-bin -Recurse -Filter dxc.exe |
+              Where-Object { $_.FullName -match '[\\/]x64[\\/]' } |
+              Select-Object -First 1
+          if (-not $d) { throw 'x64 dxc.exe not found in the official release zip' }
+          $ErrorActionPreference = 'Continue'
+          $global:LASTEXITCODE = $null
+          & $d.FullName -help *> $null
+          if ($null -eq $global:LASTEXITCODE -or $global:LASTEXITCODE -ne 0) {
+              throw "Pinned dxc failed to start (exit=$global:LASTEXITCODE): $($d.FullName)"
+          }
           Add-Content -Path $env:GITHUB_ENV -Value "DXC=$($d.FullName)"
           Write-Host "Using pinned dxc: $($d.FullName)"
 
@@ -102,8 +116,22 @@ jobs:
           # first attempt (fat LTO + Tauri). Parallelism only; artifact identical.
           CARGO_BUILD_JOBS: '2'
         run: |
-          .\scripts\build-release.ps1 -SkipInstaller *>&1 | Tee-Object -FilePath (Join-Path $env:GITHUB_WORKSPACE 'build.log')
-          if (-not (Test-Path .\dist\vodka-win64.zip)) { throw 'build-release.ps1 did not produce dist\vodka-win64.zip (see build.log, published to the diagnostics branch)' }
+          # Pre-create the log and catch terminating errors so the diagnostics
+          # branch always receives SOMETHING, even if the script dies before
+          # Tee-Object opens the file (run #3 left no build.log at all).
+          $log = Join-Path $env:GITHUB_WORKSPACE 'build.log'
+          Set-Content -Path $log -Value "=== vodka-clean-build (PURE) run ${{ github.run_number }} attempt ${{ github.run_attempt }} started $(Get-Date -Format o) ===" -Encoding utf8
+          Add-Content -Path $log -Value "DXC=$env:DXC" -Encoding utf8
+          try {
+            .\scripts\build-release.ps1 -SkipInstaller *>&1 | Tee-Object -FilePath $log -Append
+          } catch {
+            Add-Content -Path $log -Value ("=== FATAL ===`n" + ($_ | Out-String)) -Encoding utf8
+            throw
+          }
+          if (-not (Test-Path .\dist\vodka-win64.zip)) {
+            Add-Content -Path $log -Value '=== GUARD: dist\vodka-win64.zip missing ===' -Encoding utf8
+            throw 'build-release.ps1 did not produce dist\vodka-win64.zip (see build.log on the diagnostics branch)'
+          }
 
       - name: Publish build log to diagnostics branch
         if: always()
@@ -114,7 +142,10 @@ jobs:
           git config user.email clean@build.local
           git add -f build.log
           git commit -m "build log run-${{ github.run_number }} attempt-${{ github.run_attempt }}" --allow-empty
+          if ($LASTEXITCODE -ne 0) { throw "git commit failed (exit $LASTEXITCODE)" }
           git push origin HEAD:diagnostics --force
+          if ($LASTEXITCODE -ne 0) { throw "git push to diagnostics failed (exit $LASTEXITCODE)" }
+          Write-Host 'build.log published to the diagnostics branch'
 
       - name: Collect outputs
         run: |
